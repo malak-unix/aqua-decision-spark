@@ -8,3 +8,4 @@ spark-warehouse/
 
 .cache/
 data/tensift_spark/
+data/tensift.csv
