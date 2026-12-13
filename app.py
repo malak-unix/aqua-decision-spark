@@ -3,7 +3,7 @@ import time
 from html import escape
 
 import altair as alt
-import pandas as pd
+from pyspark.sql import functions as F
 import streamlit as st
 
 from moteur import session, analyser
@@ -98,18 +98,17 @@ def tableau(colonnes, lignes):
 
 def graphique(donnees, prevision=False):
     """Une colonne par courbe, avec les dates en index."""
-    noms = list(donnees.columns)
+    noms = list(dict.fromkeys(r["serie"] for r in donnees))
     couleurs = palette[:len(noms)]
     st.html('<div class="leg">' + "".join(
         f'<span class="key"><i style="background:{c}"></i>{escape(n)}</span>'
         for n, c in zip(noms, couleurs)) + '</div>')
-    long = donnees.rename_axis("date").reset_index().melt("date",var_name="serie",value_name="taux")
-    long["date"] = pd.to_datetime(long.date)
-    long["valeur"] = long.taux.map(lambda v: nombre(v) + " %")
+    long = alt.Data(values=[dict(date=r["date"].isoformat(), serie=r["serie"],
+                                  taux=r["taux"], valeur=nombre(r["taux"])+" %") for r in donnees])
     # UTC préserve le jour des mesures, quel que soit le fuseau du navigateur.
     enc = dict(
         x=alt.X("date:T", scale=alt.Scale(type="utc"),
-                axis=alt.Axis(format="%d/%m",tickCount=min(8,len(donnees)),grid=False,labelOverlap=True)),
+                axis=alt.Axis(format="%d/%m",tickCount=min(8,len(donnees)//len(noms)),grid=False,labelOverlap=True)),
         y=alt.Y("taux:Q",scale=alt.Scale(zero=False, padding=15),
                 axis=alt.Axis(tickCount=6,labelExpr="datum.label + ' %'")),
         color=alt.Color("serie:N",legend=None,scale=alt.Scale(domain=noms,range=couleurs)),
@@ -118,7 +117,7 @@ def graphique(donnees, prevision=False):
     if prevision:
         enc["strokeDash"] = alt.StrokeDash("serie:N",legend=None,
             scale=alt.Scale(domain=noms, range=[[1,0],[9,5],[3,5]]))
-    courbes = (alt.Chart(long).mark_line(strokeWidth=3,point=len(donnees)<10)
+    courbes = (alt.Chart(long).mark_line(strokeWidth=3,point=len(donnees)//len(noms)<10)
                .encode(**enc).properties(height=330)
                .configure_axis(title=None,labelFontSize=15,labelPadding=10,labelColor=texte,
                                domain=False,ticks=False,gridColor=grille)
@@ -129,83 +128,95 @@ def graphique(donnees, prevision=False):
 spark = st.cache_resource(session, show_spinner="Démarrage de Spark…")()
 
 
-@st.cache_data(show_spinner="Calcul des indicateurs et des prévisions…")
+@st.cache_resource(show_spinner="Calcul des indicateurs et des prévisions…")
 def charger():
     return analyser(spark)
 
 
-df, pred, scores = charger()
+df, pred, scores, modele = charger()
 suivi, test, live = st.tabs(["Réserves", "Prévisions J+1", "Flux simulé"])
 with suivi:
     gauche, milieu, droite = st.columns([2, 1, 1], vertical_alignment="center")
     with gauche:
         titre("Suivi des réserves", "5 barrages · Relevés journaliers")
-    jours = sorted(df.jour.unique(), reverse=True)
+    jours = [r.jour for r in df.select("jour").distinct().orderBy(F.desc("jour")).collect()]
     jour = milieu.selectbox("Date du bilan", jours, format_func=lambda j: j.strftime("%d/%m/%Y"))
     seuil = droite.number_input("Seuil de surveillance (%)", 0, 100, 70)
-    bilan = df[df.jour == jour].sort_values("taux")
-    bas = bilan.iloc[0]
-    total = bilan.reserve.sum()
-    capacite = bilan.capacite.sum()
-    cartes(("Remplissage global", nombre(100*total/capacite)+" %", "Pondéré par la capacité"),
+    bilan = df.where(F.col("jour")==jour).withColumn("alerte", F.col("taux") < seuil)
+    kpi = bilan.selectExpr("sum(reserve) AS total","sum(capacite) AS capacite",
+                           "100*sum(reserve)/sum(capacite) AS global_pct",
+                           "count_if(alerte) AS n").first()
+    details = bilan.orderBy("taux").collect()
+    bas = details[0]
+    total, capacite = kpi.total, kpi.capacite
+    cartes(("Remplissage global", nombre(kpi.global_pct)+" %", "Pondéré par la capacité"),
            ("Réserve totale", nombre(total)+" Mm³", f"Sur {nombre(capacite)} Mm³ de capacité"),
            ("Taux le plus bas", nombre(bas.taux)+" %", bas.barrage))
     titre("Évolution du remplissage")
-    graphique(df[df.jour <= jour].pivot(index="jour", columns="barrage", values="taux"))
-    n = int((bilan.taux < seuil).sum())
+    graphique(df.where(F.col("jour")<=jour).selectExpr("jour AS date","barrage AS serie","taux")
+              .orderBy("serie","date").collect())
+    n = kpi.n
     titre("Détail par barrage", f"{n} sur 5 sous le seuil indicatif de {seuil} %. Ce seuil est réservé à la démonstration.")
     tableau(["Barrage","Capacité (Mm³)","Réserve (Mm³)","Remplissage","Suivi"],
             [(r.barrage,nombre(r.capacite),nombre(r.reserve),nombre(r.taux)+" %",
-              "À surveiller" if r.taux < seuil else "Au seuil ou au-dessus") for r in bilan.itertuples()])
+              "À surveiller" if r.alerte else "Au seuil ou au-dessus") for r in details])
 
 with test:
-    gain = 100 * (1 - scores["mae_ml"] / scores["mae_reference"])
+    gain = scores["gain"]
     titre("Prévision du lendemain", f"Novembre 2026 · {scores['n']} prévisions évaluées · Erreurs en points de remplissage")
     cartes(("Erreur moyenne absolue",nombre(scores["mae_ml"],3),"Régression linéaire · MAE"),
            ("Erreur de référence",nombre(scores["mae_reference"],3),"Taux de la veille · MAE"),
            ("RMSE du modèle",nombre(scores["rmse_ml"],3),"Racine de l’erreur quadratique moyenne"))
     titre("Mesures et prévisions", f"Sur les cinq barrages, la régression réduit l’erreur absolue moyenne de {nombre(gain,1)} % par rapport au taux de la veille." if gain>0 else "La référence est au moins aussi précise en moyenne.")
-    nom = st.selectbox("Barrage", sorted(df.barrage.unique()),index=2)
-    courbe = pred[(pred.barrage==nom)&(pred.demain.astype(str)>="2026-11-01")&pred.cible.notna()]
-    graphique(courbe.set_index("demain")[["cible","prediction","taux"]].sort_index().rename(
-        columns={"cible":"Mesure réelle","prediction":"Prévision du modèle","taux":"Taux de la veille"}),True)
+    noms = [r.barrage for r in df.select("barrage").distinct().orderBy("barrage").collect()]
+    nom = st.selectbox("Barrage", noms, index=2)
+    courbe = (pred.where(F.col("barrage")==nom)
+              .where("demain >= DATE '2026-11-01' AND cible IS NOT NULL")
+              .selectExpr("demain AS date", """stack(3, 'Mesure réelle', cible,
+                            'Prévision du modèle', prediction, 'Taux de la veille', taux)
+                            AS (serie,taux)""").orderBy("date","serie"))
+    graphique(courbe.collect(),True)
     titre("Estimations du 1er décembre", "Les mesures du 1er décembre ne sont pas disponibles pour vérification.")
     tableau(["Barrage","Taux du 30 novembre","Prévision à J+1"],
             [(r.barrage,nombre(r.taux)+" %",nombre(r.prediction)+" %")
-             for r in pred[pred.jour==df.jour.max()].sort_values("prediction").itertuples()])
+             for r in pred.where(F.col("jour")==jours[0]).orderBy("prediction").collect()])
 
 with live:
     titre("Simulation de novembre", "Spark lit les relevés de cinq barrages, un fichier par jour, dans l’ordre chronologique.")
     demarrer = st.button("Démarrer la simulation", type="primary")
     resume, barre, zone = st.empty(), st.empty(), st.empty()
 
-    def afficher(lot):
-        jours_lus = 0 if lot is None else len(lot)
-        mesures = 0 if lot is None else int(lot.barrages.sum())
-        dernier = lot.iloc[-1] if jours_lus else None
-        with resume.container():
-            cartes(("Jours traités",f"{jours_lus} / 30","Novembre 2026"),
-                   ("Mesures reçues",str(mesures),"150 mesures attendues"),
-                   ("Remplissage global",nombre(dernier.taux_global)+" %" if jours_lus else "—",
-                    dernier.jour.strftime("%d/%m/%Y") if jours_lus else "En attente du premier relevé"))
-        barre.progress(jours_lus/30)
-        if jours_lus:
+    def afficher(historique, previsions):
+        dernier = historique[-1] if historique else None
+        cartes_flux = resume.container()
+        with cartes_flux:
+            cartes(("Jours traités",f"{len(historique)} / 30","Novembre 2026"),
+                   ("Mesures reçues",str(len(historique)*5),"150 mesures attendues"),
+                   ("Remplissage global",nombre(dernier.taux_global)+" %" if dernier else "—",
+                    dernier.jour.strftime("%d/%m/%Y") if dernier else "En attente du premier relevé"))
+        barre.progress(len(historique)/30)
+        if dernier:
             with zone.container():
-                titre("Remplissage du bassin", "Simulation terminée" if jours_lus==30 else "Simulation en cours…")
-                graphique(lot.set_index("jour")[["taux_global"]].rename(columns={"taux_global":"Taux pondéré"}))
+                titre("Prévision pour le "+dernier.demain.strftime("%d/%m/%Y"),
+                      "Calculée avec les relevés reçus et le modèle entraîné avant novembre.")
+                tableau(["Barrage","Taux prévu"],[(r.barrage,nombre(r.prediction)+" %") for r in previsions])
+                titre("Remplissage du bassin", "Simulation terminée" if len(historique)==30 else "Simulation en cours…")
+                graphique([dict(date=r.jour,serie="Taux pondéré",taux=r.taux_global) for r in historique])
                 titre("Derniers relevés")
                 tableau(["Jour","Barrages","Réserve (Mm³)","Remplissage"],
                         [(r.jour.strftime("%d/%m/%Y"),r.barrages,nombre(r.reserve_mm3),nombre(r.taux_global)+" %")
-                         for r in lot.tail(5).iloc[::-1].itertuples()])
+                         for r in historique[-5:][::-1]])
 
     if demarrer:
-        st.session_state.lot = None
-        afficher(None)
-        for lot in rejouer(spark,df):
-            st.session_state.lot = lot
-            afficher(lot)
-            time.sleep(1)
+        historique = []
+        st.session_state.flux = (historique, [])
+        afficher(historique, [])
+        for lot in rejouer(spark,df,modele):
+            historique.append(lot[0])
+            st.session_state.flux = (historique,lot)
+            afficher(historique,lot)
+            time.sleep(0.4)
     else:
-        afficher(st.session_state.get("lot"))
+        afficher(*st.session_state.get("flux", ([], [])))
 
 st.caption("Source · Agence du Bassin Hydraulique du Tensift · data.gov.ma · ODbL")
