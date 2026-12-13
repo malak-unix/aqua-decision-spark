@@ -5,3 +5,6 @@ data/raw/
 artifacts/
 spark-warehouse/
 .env
+
+.cache/
+data/tensift_spark/
